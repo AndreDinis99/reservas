@@ -1,0 +1,96 @@
+# Pedidos de teste manuais (VS Code REST Client / Visual Studio / Rider).
+# O cookie de sessão é guardado depois do login e enviado nos pedidos seguintes.
+# As datas estão em UTC; em Lisboa, no inverno UTC = hora local, no verão UTC = local - 1h.
+
+@base = http://localhost:5253
+@date = 2026-12-04
+
+### Login (cria a conta na primeira vez e define o PIN, só se o nome estiver em Auth:AllowedUsernames)
+POST {{base}}/api/auth/login
+Content-Type: application/json
+
+{ "username": "ana", "pin": "1234" }
+
+### Nome sem conta e fora de Auth:AllowedUsernames (401 "Credenciais inválidas", igual a um PIN errado)
+POST {{base}}/api/auth/login
+Content-Type: application/json
+
+{ "username": "nome-desconhecido", "pin": "1234" }
+
+### PIN errado (401; à 5.ª falha seguida dá 423 "Conta bloqueada" com Retry-After)
+POST {{base}}/api/auth/login
+Content-Type: application/json
+
+{ "username": "ana", "pin": "0000" }
+
+# Mais de 10 pedidos de login por minuto do mesmo IP dão 429 "Demasiados pedidos" com Retry-After
+# (sempre a duração da janela, 60 s: é um máximo, a janela pode abrir antes).
+
+### Utilizador atual
+GET {{base}}/api/auth/me
+
+### Recursos
+GET {{base}}/api/resources
+
+### Um recurso
+GET {{base}}/api/resources/3
+
+### Disponibilidade de um dia (horário, limites, períodos ocupados e as minhas reservas)
+GET {{base}}/api/resources/3/availability?date={{date}}
+
+### Reservar 09:10–10:47 (qualquer minuto, entre 15 min e 4 h)
+POST {{base}}/api/reservations
+Content-Type: application/json
+
+{ "resourceId": 3, "start": "{{date}}T09:10:00Z", "end": "{{date}}T10:47:00Z" }
+
+### Reserva com segundos (400)
+POST {{base}}/api/reservations
+Content-Type: application/json
+
+{ "resourceId": 3, "start": "{{date}}T09:15:30Z", "end": "{{date}}T10:00:00Z" }
+
+### Reserva com mais de 4 horas (400)
+POST {{base}}/api/reservations
+Content-Type: application/json
+
+{ "resourceId": 3, "start": "{{date}}T09:00:00Z", "end": "{{date}}T13:01:00Z" }
+
+### Reserva fora do horário (400)
+POST {{base}}/api/reservations
+Content-Type: application/json
+
+{ "resourceId": 3, "start": "{{date}}T19:30:00Z", "end": "{{date}}T20:10:00Z" }
+
+### As minhas reservas ativas
+GET {{base}}/api/reservations/mine
+
+### Todas as minhas reservas (histórico)
+GET {{base}}/api/reservations/mine?includePast=true
+
+### Parâmetro mal formado (400 "Pedido inválido", não 500)
+GET {{base}}/api/reservations/mine?includePast=true:
+
+### Data inválida (400)
+GET {{base}}/api/resources/3/availability?date=abc
+
+### JSON mal formado (400)
+POST {{base}}/api/reservations
+Content-Type: application/json
+
+{ "resourceId": 3, "start":
+
+### Login com dados inválidos (400 "Dados inválidos", com erros por campo)
+POST {{base}}/api/auth/login
+Content-Type: application/json
+
+{ "username": "x", "pin": "12" }
+
+### Cancelar uma reserva (404 se não existir, já estiver cancelada ou for de outra pessoa)
+DELETE {{base}}/api/reservations/1
+
+### Logout (204; troca o carimbo da sessão e invalida no servidor todas as sessões deste utilizador)
+POST {{base}}/api/auth/logout
+
+### Depois do logout, o cookie antigo já não serve (401 "Não autenticado")
+GET {{base}}/api/auth/me

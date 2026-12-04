@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${CLAUDE_PROJECT_DIR}/.claude/hooks/formatar.ps1\"",
+            "timeout": 60,
+            "statusMessage": "A formatar o ficheiro..."
+          }
+        ]
+      }
+    ]
+  }
+}

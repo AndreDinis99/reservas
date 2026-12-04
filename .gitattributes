@@ -1,0 +1,2 @@
+# Guardar e manter todos os ficheiros de texto com fins de linha LF (igual ao .editorconfig)
+* text=auto eol=lf

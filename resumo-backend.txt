@@ -1,0 +1,605 @@
+RESUMO DOS FICHEIROS DO BACKEND - Site de Reservas
+==================================================
+
+Backend: ASP.NET Core Minimal API (.NET 10) + Entity Framework Core 10 + SQLite.
+Pastas: backend/ (a API) e backend.Tests/ (os testes automáticos).
+
+Para cada ficheiro:
+  PROPÓSITO  - porque é que o ficheiro existe (que problema resolve).
+  O QUE FAZ  - o que está lá dentro e como funciona.
+  LIGAÇÕES   - que outros ficheiros o usam ou são usados por ele.
+
+
+COMO AS PEÇAS SE ENCAIXAM (visão geral)
+---------------------------------------
+Um pedido do browser segue sempre este caminho:
+
+  1. Endpoints/  recebe o pedido HTTP (ex.: POST /api/reservations),
+                 confirma que o utilizador tem sessão e lê os dados.
+  2. Services/   aplica as regras de negócio (horário, duração,
+                 capacidade, bloqueio do PIN...).
+  3. Data/       lê e grava na base de dados através do EF Core,
+                 usando as classes de Models/.
+  4. Dtos/       define o formato do JSON que volta para o browser.
+
+Options/ guarda as regras configuráveis e Program.cs liga tudo.
+A separação existe para que cada parte tenha uma só responsabilidade:
+os endpoints não sabem regras de negócio, e os serviços não sabem de
+HTTP. Isto facilita os testes e as alterações.
+
+
+==========================================================================
+RAIZ DO PROJETO
+==========================================================================
+
+Reservas.slnx
+  PROPÓSITO  Juntar os vários projetos .NET num só, para os poder compilar
+             e testar de uma vez.
+  O QUE FAZ  Lista o projeto da API (backend) e o projeto de testes
+             (backend.Tests).
+  LIGAÇÕES   Usado por "dotnet build Reservas.slnx" e
+             "dotnet test Reservas.slnx", e pelo Visual Studio.
+
+dotnet-tools.json
+  PROPÓSITO  Fixar as ferramentas .NET de linha de comandos que o projeto
+             precisa, para qualquer pessoa as instalar com
+             "dotnet tool restore".
+  O QUE FAZ  Regista a ferramenta dotnet-ef (versão 10), que cria e aplica
+             migrações da base de dados.
+  LIGAÇÕES   Usado pelo comando "dotnet ef migrations add ...".
+
+
+==========================================================================
+backend/ (RAIZ)
+==========================================================================
+
+Program.cs
+  PROPÓSITO  Ponto de entrada: é o primeiro código a correr quando se faz
+             "dotnet run". Monta a aplicação inteira.
+  O QUE FAZ  - Liga a base de dados SQLite (lê o caminho do appsettings).
+             - Lê e valida as configurações "Booking" e "Auth" logo no
+               arranque (se estiverem erradas, a aplicação nem arranca).
+             - Regista os serviços para que os endpoints os possam pedir
+               (injeção de dependências): ReservationService, AuthService,
+               OpeningHoursService, o relógio (TimeProvider) e o
+               PasswordHasher (que cria e verifica os hashes do PIN).
+             - Configura o login por cookie: nome "reservas.auth", só
+               acessível pelo servidor (HttpOnly), válido Auth:SessionHours
+               (12 h), renovado enquanto o site é usado. Em vez de
+               redirecionar para uma página de login, responde 401/403
+               (porque é uma API). Em cada pedido rejeita cookies de
+               utilizadores que já não existem e cookies cujo carimbo de
+               sessão já não é o atual (depois de um logout, ou se a base
+               de dados foi recriada e outro utilizador tem o mesmo id).
+             - Limite de pedidos de login por IP (rate limiting): acima do
+               limite responde 429 "Demasiados pedidos" com Retry-After (a
+               duração da janela inteira: é um máximo, não o tempo exato
+               que falta).
+             - Ativa as respostas de erro no formato ProblemDetails, com
+               os erros genéricos da framework traduzidos para português
+               (ProblemDetailsLocalization).
+             - Aplica as migrações e cria os recursos iniciais (SeedData).
+             - Liga as rotas dos três ficheiros de Endpoints/.
+  LIGAÇÕES   Usa praticamente todas as outras pastas.
+
+Reservas.Api.csproj
+  PROPÓSITO  Descrever o projeto para o compilador.
+  O QUE FAZ  Indica a versão do .NET (10), ativa os avisos de valores
+             nulos (Nullable) e lista os pacotes NuGet: EF Core para
+             SQLite e EF Core Design (necessário para as migrações). Os
+             pacotes estão fixados na versão 10.x, porque a versão 11 só
+             funciona com .NET 11.
+  LIGAÇÕES   Usado pelo "dotnet build"; referido pelo projeto de testes.
+
+appsettings.json
+  PROPÓSITO  Ter num só sítio os valores que podem mudar sem alterar
+             código.
+  O QUE FAZ  - ConnectionStrings:Default: onde fica a base de dados
+               (reservas.db).
+             - Booking: as regras de reserva:
+                 OpenTime/CloseTime   horário (08:00 - 20:00)
+                 TimeZone             fuso dos horários (Europe/Lisbon)
+                 MinDurationMinutes   duração mínima (15)
+                 MaxDurationMinutes   duração máxima (240 = 4 h)
+                 MaxDaysAhead         antecedência máxima (30 dias)
+                 MaxActiveReservationsPerUser   reservas futuras (5)
+             - Auth: as regras do login e da sessão:
+                 AllowedUsernames     nomes que podem criar conta ([])
+                 MaxFailedPinAttempts PINs errados até bloquear (5)
+                 LockoutBaseMinutes   primeiro bloqueio (5 min, depois
+                                      duplica a cada bloqueio seguido)
+                 LockoutMaxMinutes    bloqueio máximo (60 min; aceita no
+                                      máximo 7 dias)
+                 SessionHours         validade do cookie (12 h)
+                 LoginRateLimit...    pedidos de login por IP (10/60 s)
+             - Logging: quanto detalhe aparece no terminal.
+  LIGAÇÕES   Lido no Program.cs e transformado em BookingOptions e
+             AuthOptions.
+
+appsettings.Development.json
+  PROPÓSITO  Configuração que só se aplica em desenvolvimento (quando se
+             corre com "dotnet run" no computador).
+  O QUE FAZ  Ajusta os níveis de log. Os valores aqui sobrepõem-se aos do
+             appsettings.json.
+  LIGAÇÕES   Ativado pelo ambiente "Development" (launchSettings.json).
+
+Reservas.Api.http
+  PROPÓSITO  Testar a API à mão, sem precisar do frontend.
+  O QUE FAZ  Lista pedidos prontos a enviar (login, recursos,
+             disponibilidade, criar uma reserva 09:10-10:47, casos de erro
+             como segundos, mais de 4 h ou fora do horário, listar e
+             cancelar). Abre-se no VS Code (extensão REST Client), Visual
+             Studio ou Rider e envia-se com um clique.
+  LIGAÇÕES   Fala com a API em http://localhost:5253.
+
+Properties/launchSettings.json
+  PROPÓSITO  Dizer ao "dotnet run" como arrancar a aplicação.
+  O QUE FAZ  Define o endereço (http://localhost:5253), o ambiente
+             "Development" e que não abre o browser automaticamente.
+  LIGAÇÕES   O endereço tem de bater certo com o proxy do frontend
+             (frontend/vite.config.js).
+
+reservas.db (criado automaticamente; não é código)
+  PROPÓSITO  Guardar os dados de forma permanente.
+  O QUE FAZ  Ficheiro SQLite com as tabelas Users, Resources e
+             Reservations. Apagá-lo (com o backend parado) recomeça tudo do
+             zero.
+  LIGAÇÕES   Criado e atualizado pelas Migrations/ e pelo AppDbContext.
+
+
+==========================================================================
+backend/Models/ - as tabelas da base de dados
+==========================================================================
+Cada classe é uma tabela e cada propriedade é uma coluna. O EF Core usa
+estas classes para criar as tabelas e para ler/gravar os dados.
+
+User.cs
+  PROPÓSITO  Representar uma conta de utilizador.
+  O QUE FAZ  Colunas:
+               Id                  número único
+               Username            nome (único, guardado em minúsculas)
+               PinHash             hash do PIN (o PIN nunca é guardado)
+               FailedPinAttempts   PINs errados seguidos
+               LockoutUntil        até quando a conta está bloqueada
+               LockoutCount        bloqueios seguidos desde o último login
+                                   correto (define a duração do próximo)
+               SessionStamp        carimbo aleatório das sessões (gerado
+                                   ao criar a conta); o logout troca-o
+                                   por outro e os cookies com o carimbo
+                                   antigo deixam de ser aceites. Por ser
+                                   aleatório, um cookie de uma base de
+                                   dados apagada não serve a um
+                                   utilizador novo com o mesmo id
+               CreatedAt           data de criação
+             Também tem a lista das reservas do utilizador.
+  LIGAÇÕES   Usado pelo AuthService (login) e pelas reservas.
+
+Resource.cs
+  PROPÓSITO  Representar algo que se pode reservar.
+  O QUE FAZ  Colunas: Id, Name, Description, Location e Capacity.
+             Capacity é o número de unidades que podem estar reservadas ao
+             mesmo tempo: 1 para uma sala, 5 para "Portáteis".
+  LIGAÇÕES   Criado pelo SeedData; lido pelos endpoints de recursos e pelo
+             ReservationService (para saber a capacidade).
+
+Reservation.cs
+  PROPÓSITO  Representar uma reserva.
+  O QUE FAZ  Colunas:
+               ResourceId / UserId   que recurso e quem reservou
+               StartUtc / EndUtc     início e fim, sempre em UTC
+               CreatedAt             quando foi feita
+               CancelledAt           quando foi cancelada (vazio se ativa)
+             Cancelar não apaga a reserva: só preenche CancelledAt
+             ("soft delete"). Assim fica o histórico, e as canceladas são
+             ignoradas nas contas de capacidade.
+  LIGAÇÕES   Criada e cancelada pelo ReservationService.
+
+
+==========================================================================
+backend/Data/ - acesso à base de dados
+==========================================================================
+
+AppDbContext.cs
+  PROPÓSITO  Ser a "ponte" entre o código C# e a base de dados SQLite.
+  O QUE FAZ  - Expõe as tabelas (Users, Resources, Reservations) para
+               fazer consultas em C# (LINQ), que o EF Core traduz para SQL.
+             - Define regras da base de dados: tamanhos máximos dos textos,
+               nome de utilizador único, índices para acelerar a pesquisa
+               de reservas (por recurso e horário, por utilizador), regras
+               que a própria base de dados verifica (capacidade >= 1, fim
+               depois do início) e o que acontece ao apagar (as reservas
+               de um recurso ou utilizador apagado também são apagadas).
+             - Conversores de datas: o SQLite não guarda se uma data é UTC
+               ou hora local. O conversor garante que todas as datas lidas
+               vêm marcadas como UTC, evitando erros de fuso horário.
+  LIGAÇÕES   Usado por todos os Services e por alguns Endpoints. As
+             Migrations/ são geradas a partir dele.
+
+SeedData.cs
+  PROPÓSITO  Ter dados para começar a usar o site logo na primeira vez.
+  O QUE FAZ  Tem uma lista de recursos e cria os que ainda não existem
+             na tabela Resources (compara pelo nome):
+               Sala de Reuniões A  (capacidade 1)
+               Sala de Formação    (capacidade 1)
+               Portáteis           (capacidade 5)
+               Projetor portátil   (capacidade 2)
+               Telemóvel           (capacidade 1)
+             Os que já existem não são alterados nem duplicados.
+  LIGAÇÕES   Chamado pelo Program.cs no arranque. Para acrescentar um
+             recurso, junta-se à lista e reinicia-se o backend (não é
+             preciso recriar a base de dados). Testado em SeedDataTests.cs.
+
+
+==========================================================================
+backend/Migrations/ - código gerado pelo EF Core (NÃO editar à mão)
+==========================================================================
+As migrações são o "histórico de versões" da estrutura da base de dados.
+Quando um modelo muda, cria-se uma migração nova com
+"dotnet ef migrations add Nome --project backend"; no arranque, o
+Program.cs aplica as que ainda faltam.
+
+20261203093338_Initial.cs
+  PROPÓSITO  Criar a estrutura inicial da base de dados.
+  O QUE FAZ  Up(): cria as 3 tabelas, chaves, índices e regras.
+             Down(): desfaz tudo (apaga as tabelas).
+
+20261203093338_Initial.Designer.cs
+  PROPÓSITO  Metadados da migração inicial.
+  O QUE FAZ  Guarda como era o modelo no momento desta migração; usado
+             internamente pelo EF Core.
+
+20261203140136_LoginSecurity.cs (+ .Designer.cs)
+  PROPÓSITO  Acrescentar as colunas da segurança do login.
+  O QUE FAZ  Up(): junta LockoutCount e SessionVersion à tabela Users
+             (ambas a 0 nas contas existentes). Down(): remove-as.
+
+20261203153443_SessionStamp.cs (+ .Designer.cs)
+  PROPÓSITO  Trocar a versão das sessões (contador) por um carimbo
+             aleatório.
+  O QUE FAZ  Up(): junta a coluna SessionStamp a Users, dá a cada conta
+             existente um carimbo aleatório diferente (randomblob do
+             SQLite) e remove a coluna SessionVersion. Os cookies antigos
+             deixam de valer (é preciso voltar a entrar). Down(): volta ao
+             SessionVersion a 0.
+
+AppDbContextModelSnapshot.cs
+  PROPÓSITO  "Fotografia" do modelo atual.
+  O QUE FAZ  O EF Core compara-a com os Models/ para saber o que mudou
+             quando se cria uma migração nova.
+
+
+==========================================================================
+backend/Options/
+==========================================================================
+
+BookingOptions.cs
+  PROPÓSITO  Transformar a secção "Booking" do appsettings.json num objeto
+             C#, para o código usar valores com nome e tipo em vez de
+             números soltos.
+  O QUE FAZ  - Tem uma propriedade por regra (OpenTime, CloseTime,
+               TimeZone, MinDurationMinutes, MaxDurationMinutes,
+               MaxDaysAhead, MaxActiveReservationsPerUser), cada uma com um
+               valor por omissão.
+             - IsValid() verifica se a configuração faz sentido: abertura
+               antes do fecho, mínimo <= máximo, máximo não maior do que o
+               dia aberto, e fuso horário que existe mesmo. É chamado no
+               arranque, por isso um erro de configuração é detetado logo e
+               não só no primeiro pedido.
+  LIGAÇÕES   Registado no Program.cs; usado pelo ReservationService e
+             pelo OpeningHoursService.
+
+AuthOptions.cs
+  PROPÓSITO  Transformar a secção "Auth" do appsettings.json num objeto
+             C# (regras de segurança do login e da sessão).
+  O QUE FAZ  - Propriedades: AllowedUsernames, MaxFailedPinAttempts,
+               LockoutBaseMinutes, LockoutMaxMinutes, SessionHours e as
+               do limite de pedidos por IP.
+             - LockoutDuration(n): duração de um bloqueio depois de n
+               bloqueios seguidos (5, 10, 20, 40, 60, 60... minutos).
+             - IsAllowedUsername(nome): se o nome pode criar conta
+               (ignora maiúsculas, espaços e entradas vazias da lista).
+             - IsValid(): valores com sentido, verificado no arranque.
+  LIGAÇÕES   Registado no Program.cs; usado pelo AuthService. Testado em
+             AuthOptionsTests.cs.
+
+
+==========================================================================
+backend/Services/ - as regras de negócio (o "cérebro" da aplicação)
+==========================================================================
+
+AuthService.cs
+  PROPÓSITO  Decidir se um login é aceite, de forma segura.
+  O QUE FAZ  LoginAsync(nome, PIN):
+             - Se o nome não existe: só cria a conta (primeiro login =
+               registo) se o nome estiver em Auth:AllowedUsernames. Se não
+               estiver, devolve NotAllowed, gastando o mesmo tempo de uma
+               verificação de PIN (para a rapidez da resposta não revelar
+               que o nome não tem conta).
+             - Se a conta está bloqueada, recusa logo (mesmo com o PIN
+               certo).
+             - Verifica o PIN contra o hash guardado. Esta verificação é
+               propositadamente lenta (dificulta ataques) e por isso é
+               feita fora da transação, para não atrasar os outros logins.
+             - Numa transação, volta a ler o utilizador e decide:
+                 PIN errado  -> soma 1 às tentativas; à 5.ª bloqueia a
+                                conta. O bloqueio é progressivo: 5 min,
+                                depois 10, 20, 40, até ao máximo de 60;
+                 PIN certo   -> repõe tentativas e bloqueios a 0.
+               A transação garante que muitos pedidos ao mesmo tempo não
+               conseguem fazer mais de 5 tentativas (problema encontrado na
+               revisão de código e corrigido).
+             Devolve um LoginResult (Ok, Created, WrongPin, NotAllowed,
+             LockedOut ou Conflict) em vez de uma resposta HTTP.
+             LogoutAsync(id): troca o SessionStamp do utilizador por um
+             novo aleatório, o que invalida todos os cookies emitidos
+             antes.
+             IsSessionValidAsync(id, carimbo): usado em cada pedido para
+             confirmar que o cookie ainda é válido (carimbo igual ao da
+             conta; um carimbo vazio nunca é válido).
+  LIGAÇÕES   Chamado pelo AuthEndpoints; usa AppDbContext, PasswordHasher
+             e TimeProvider.
+
+OpeningHoursService.cs
+  PROPÓSITO  Tratar do horário de funcionamento e da conversão entre hora
+             de Lisboa e UTC (a base de dados guarda tudo em UTC).
+  O QUE FAZ  - GetOpeningHours(dia): devolve a abertura e o fecho desse dia
+               em UTC. No inverno, 08:00 em Lisboa = 08:00 UTC; no verão =
+               07:00 UTC. Trata os dias de mudança de hora.
+             - ValidateWithinOpeningHours(início, fim): confirma que a
+               reserva fica entre a abertura e o fecho do mesmo dia; se não,
+               devolve a mensagem de erro.
+             - LocalDate / ToLocal: convertem uma data UTC para o dia/hora
+               de Lisboa (usado, por exemplo, para os "30 dias de
+               antecedência").
+  LIGAÇÕES   Usado pelo ReservationService.
+
+Occupancy.cs
+  PROPÓSITO  Responder à pergunta "quantas reservas estão a decorrer ao
+             mesmo tempo, em cada momento?", agora que as reservas podem
+             começar e acabar em qualquer minuto.
+  O QUE FAZ  - Segments(reservas, de, até): percorre os inícios (+1) e os
+               fins (-1) de todas as reservas por ordem de tempo
+               ("varrimento") e devolve os períodos com o número de
+               reservas em simultâneo. Ex.: 09:00-09:30 -> 1, 09:30-10:00
+               -> 2. Uma reserva que acaba às 10:00 e outra que começa às
+               10:00 não contam como sobrepostas.
+             - FullPeriods(segmentos, capacidade): devolve só os períodos em
+               que o recurso está cheio (reservas >= capacidade).
+             São funções "puras" (não acedem à base de dados), por isso são
+             fáceis de testar.
+  LIGAÇÕES   Usado pelo ReservationService (criar reserva e
+             disponibilidade).
+
+ReservationService.cs
+  PROPÓSITO  Concentrar todas as regras das reservas.
+  O QUE FAZ  - CreateAsync: valida, por esta ordem,
+                 1. início e fim ao minuto (sem segundos);
+                 2. fim depois do início;
+                 3. duração entre 15 min e 4 h;
+                 4. dentro do horário e no mesmo dia;
+                 5. não começa no passado;
+                 6. no máximo 30 dias de antecedência.
+               Depois, numa transação (para dois pedidos simultâneos não
+               ficarem com a mesma vaga):
+                 7. o recurso existe;
+                 8. o utilizador tem menos de 5 reservas futuras;
+                 9. o utilizador não tem já outra reserva deste recurso a
+                    sobrepor-se;
+                10. há capacidade em todos os minutos (usa o Occupancy).
+                    Se não houver, devolve os períodos em conflito.
+               Se tudo passar, grava a reserva.
+             - CancelAsync: só o dono pode cancelar, e só antes de a reserva
+               começar; marca CancelledAt. Uma reserva de outra pessoa é
+               tratada como inexistente (NotFound), para não revelar que
+               existe.
+             - GetAvailabilityAsync: para um recurso e um dia, devolve o
+               horário, os limites, os períodos ocupados (com quantas
+               unidades livres) e as reservas do próprio utilizador. Nunca
+               revela quem fez as outras reservas.
+             - ToDto: converte uma reserva para o formato enviado ao
+               browser, com o estado "active", "past" ou "cancelled".
+             Devolve um ReservationResult (Ok, Invalid, NotFound ou
+             Conflict) em vez de uma resposta HTTP.
+  LIGAÇÕES   Chamado pelo ResourceEndpoints e ReservationEndpoints; usa
+             AppDbContext, OpeningHoursService, Occupancy, BookingOptions e
+             TimeProvider.
+
+
+==========================================================================
+backend/Endpoints/ - as rotas da API (só tratam do HTTP)
+==========================================================================
+Cada ficheiro agrupa as rotas de um tema. O trabalho de um endpoint é:
+ler o pedido, chamar o serviço certo e transformar o resultado numa
+resposta HTTP com o código certo. As regras ficam nos Services.
+
+AuthEndpoints.cs
+  PROPÓSITO  Rotas de entrada e saída de sessão.
+  O QUE FAZ  - POST /api/auth/login: valida o formato (nome com 3-50
+               caracteres permitidos, PIN com 4 dígitos), chama o
+               AuthService e, se aceite, cria o cookie de sessão (com o
+               carimbo da sessão). Respostas: 200 (ok), 400 (formato
+               inválido), 401 (PIN errado ou nome não autorizado, com a
+               mesma resposta nos dois casos), 423 (conta bloqueada, com
+               Retry-After), 409 (conta a ser criada por outro pedido ao
+               mesmo tempo), 429 (demasiados pedidos do mesmo IP).
+             - POST /api/auth/logout: termina a sessão no servidor (o
+               cookie antigo deixa de servir) e apaga o cookie.
+             - GET /api/auth/me: devolve o utilizador com sessão (usado pelo
+               frontend para saber se já há sessão ao abrir o site).
+  LIGAÇÕES   Usa AuthService, Dtos e ClaimsPrincipalExtensions.
+
+ResourceEndpoints.cs
+  PROPÓSITO  Rotas para consultar recursos.
+  O QUE FAZ  Todas exigem sessão.
+             - GET /api/resources: lista de recursos.
+             - GET /api/resources/{id}: um recurso (404 se não existir).
+             - GET /api/resources/{id}/availability?date=AAAA-MM-DD:
+               disponibilidade desse dia (usado pela linha do tempo do
+               frontend).
+  LIGAÇÕES   Usa AppDbContext, ReservationService e Dtos.
+
+ReservationEndpoints.cs
+  PROPÓSITO  Rotas para criar, ver e cancelar reservas.
+  O QUE FAZ  Todas exigem sessão; o utilizador vem sempre do cookie (nunca
+             do pedido, para ninguém se fazer passar por outro).
+             - POST /api/reservations: cria. 201 (criada), 400 (regra
+               violada, com a mensagem), 404 (recurso não existe), 409 (sem
+               vagas, com a lista "conflicts").
+             - GET /api/reservations/mine: as minhas reservas futuras; com
+               ?includePast=true inclui as passadas e as canceladas.
+             - DELETE /api/reservations/{id}: cancela. 204 (ok), 404 (não
+               existe, já cancelada ou de outra pessoa: sempre a mesma
+               resposta), 400 (já começou).
+             ToProblem() converte os resultados do serviço em erros
+             ProblemDetails.
+  LIGAÇÕES   Usa ReservationService, AppDbContext, Dtos e
+             ClaimsPrincipalExtensions.
+
+
+==========================================================================
+backend/Dtos/
+==========================================================================
+
+Dtos.cs
+  PROPÓSITO  Definir exatamente o que entra e sai da API, separado dos
+             Models. Assim nunca se envia por engano um dado interno (como
+             o hash do PIN) e a base de dados pode mudar sem mudar o JSON.
+  O QUE FAZ  "DTO" = Data Transfer Object. Contém records simples:
+               LoginRequest            { username, pin }       (entra)
+               LoginResponse / UserDto { id, username, ... }   (sai)
+               ResourceDto             dados de um recurso
+               AvailabilityDto         horário, limites, busy, mine
+               BusyPeriodDto           período ocupado + unidades livres
+               MyPeriodDto             uma reserva minha nesse dia
+               PeriodDto               período { start, end } (conflitos)
+               CreateReservationRequest { resourceId, start, end } (entra)
+               ReservationDto          uma reserva com o seu estado
+  LIGAÇÕES   Usados pelos Endpoints e pelos Services; o frontend depende
+             deste formato.
+
+
+==========================================================================
+backend/Extensions/
+==========================================================================
+
+ClaimsPrincipalExtensions.cs
+  PROPÓSITO  Ter uma forma única e segura de saber "quem está a fazer este
+             pedido".
+  O QUE FAZ  GetUserId() lê o id do utilizador guardado no cookie de
+             sessão. FindUserId() faz o mesmo mas devolve vazio em vez de
+             dar erro. FindSessionStamp() lê o carimbo da sessão guardado
+             no cookie (vazio se o cookie for antigo e não o tiver).
+  LIGAÇÕES   Usado pelos Endpoints e pelo Program.cs (validação do
+             cookie).
+
+ProblemDetailsLocalization.cs
+  PROPÓSITO  Garantir que todos os erros chegam ao browser em português.
+  O QUE FAZ  Troca o título e o detalhe dos erros genéricos da framework
+             (400, 401, 403, 404, 500...) por textos em português, sem
+             mexer nos erros criados pelos endpoints.
+  LIGAÇÕES   Registado no Program.cs (AddProblemDetails). Testado em
+             ErrorHandlingTests.cs.
+
+
+==========================================================================
+backend.Tests/ - testes automáticos (xUnit)
+==========================================================================
+Correm com "dotnet test Reservas.slnx". Servem para garantir que as regras
+continuam certas depois de cada alteração. Usam uma base de dados SQLite
+em memória (ou temporária) e um relógio falso, por isso não mexem na
+reservas.db nem dependem da hora real.
+
+Reservas.Api.Tests.csproj
+  PROPÓSITO  Projeto de testes.
+  O QUE FAZ  Lista os pacotes de teste (xUnit, SQLite) e referencia o
+             projeto da API, para os testes poderem usar as suas classes.
+
+TestEnvironment.cs
+  PROPÓSITO  Evitar repetir a mesma preparação em todos os testes.
+  O QUE FAZ  Cria uma base de dados vazia em memória, um relógio falso
+             (FakeTimeProvider, com "agora" fixo em 1 de julho de 2027) e
+             os serviços. Tem funções auxiliares: AddUser, AddResource e
+             Local (converte hora de Lisboa para UTC).
+  LIGAÇÕES   Usado pelos ficheiros de testes de reservas.
+
+ReservationServiceTests.cs
+  PROPÓSITO  Provar que as regras de reserva funcionam.
+  O QUE FAZ  Testa: minutos arbitrários (09:10-10:47), limites de duração
+             (14 min recusado, 15 min aceite, 4 h aceite, 4h01 recusado),
+             segundos recusados, fora do horário, passado, antecedência,
+             limite de 5 reservas, capacidade com sobreposições parciais,
+             intervalos encostados, canceladas que não contam, cancelamento
+             por outro utilizador e cálculo da disponibilidade.
+
+AuthServiceTests.cs
+  PROPÓSITO  Provar que o login e o bloqueio são seguros.
+  O QUE FAZ  Testa a criação de conta (só para nomes autorizados), PIN
+             errado (tentativas a descer), bloqueio à 5.ª falha, bloqueio
+             progressivo (5, 10, 20, 40, 60 min), PIN certo recusado
+             durante o bloqueio, 20 pedidos em paralelo que não conseguem
+             passar das 5 tentativas, contas existentes fora da lista, o
+             logout a trocar o carimbo da sessão, carimbos aleatórios
+             diferentes por conta e a criação simultânea da mesma conta
+             (Conflict, sem contas duplicadas).
+
+AuthOptionsTests.cs
+  PROPÓSITO  Provar que a configuração "Auth" é interpretada bem.
+  O QUE FAZ  Testa a duração progressiva do bloqueio (com máximo e sem
+             overflow), a comparação da lista de nomes, os valores
+             inválidos e o teto de 7 dias para LockoutMaxMinutes.
+
+SessionStampMigrationTests.cs
+  PROPÓSITO  Provar que a migração SessionStamp trata bem as contas que
+             já existiam.
+  O QUE FAZ  Cria contas no formato antigo numa base temporária, aplica a
+             migração e confirma que cada uma tem um carimbo aleatório
+             diferente e mantém os outros dados.
+
+ApiFactory.cs
+  PROPÓSITO  Arrancar a API inteira dentro dos testes (sem portas e sem
+             tocar na reservas.db), para testar pedidos HTTP reais.
+  O QUE FAZ  Usa uma base de dados SQLite temporária, define os nomes
+             autorizados dos testes e desliga o limite por IP. Variantes:
+             RateLimitedApiFactory (limite de 3 logins por minuto),
+             FakeTimeApiFactory (relógio falso, para prazos exatos) e
+             ProductionApiFactory (ambiente "Production").
+
+ErrorHandlingTests.cs
+  PROPÓSITO  Provar que os erros HTTP chegam certos e em português.
+  O QUE FAZ  Pedidos mal formados dão 400 (não 500), 401 sem sessão,
+             404 dos endpoints intactos, em Development e Production.
+
+AuthEndpointsTests.cs
+  PROPÓSITO  Provar a segurança do login pela API (testes HTTP).
+  O QUE FAZ  401 igual para nome não autorizado e PIN errado; 423 com
+             Retry-After depois de 5 PINs errados; cookie antigo recusado
+             (401) depois do logout; cookie sem carimbo ou com carimbo
+             errado recusado (401); cookie de uma base de dados recriada
+             sem acesso ao utilizador novo com o mesmo id; cookie válido
+             durante Auth:SessionHours (12 h); 429 com Retry-After acima
+             do limite de logins por IP.
+
+SeedDataTests.cs
+  PROPÓSITO  Provar que o seed cria só os recursos que faltam.
+
+OpeningHoursServiceTests.cs
+  PROPÓSITO  Provar que as conversões de horário estão certas.
+  O QUE FAZ  Testa o horário em UTC no inverno, no verão e nos dias de
+             mudança de hora, e a validação "dentro do horário e no mesmo
+             dia".
+
+OccupancyTests.cs
+  PROPÓSITO  Provar que o cálculo de sobreposições está certo.
+  O QUE FAZ  Testa segmentos com várias reservas, intervalos encostados,
+             reservas recortadas ao intervalo pedido e períodos cheios.
+
+BookingOptionsTests.cs
+  PROPÓSITO  Provar que uma configuração errada é detetada.
+  O QUE FAZ  Testa valores inválidos (mínimo maior que o máximo, horário
+             invertido, fuso horário inexistente, etc.).
+
+AvailabilityContractTests.cs
+  PROPÓSITO  Proteger o "contrato" com o frontend.
+  O QUE FAZ  Confirma o JSON exato devolvido por /availability (nomes dos
+             campos e formato das datas). Se alguém mudar o formato sem
+             querer, este teste falha antes de o frontend avariar.
